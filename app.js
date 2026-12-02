@@ -334,6 +334,31 @@ function saveCache() {
   }));
 }
 
+function isRealAsset(asset) {
+  return asset && asset.demo === false && Number.isFinite(asset.price) && Array.isArray(asset.series) && asset.series.length > 0;
+}
+
+async function loadMarketSnapshot() {
+  try {
+    const response = await fetch(`data/market.json?_=${Date.now()}`, { cache: "no-store" });
+    if (!response.ok) return false;
+    const snapshot = await response.json();
+    if (!snapshot.updatedAt || !snapshot.assets || (state.lastUpdated && state.lastUpdated >= snapshot.updatedAt)) return false;
+    const merge = asset => isRealAsset(snapshot.assets[asset.symbol]) ? { ...asset, ...snapshot.assets[asset.symbol] } : asset;
+    state.indices = state.indices.map(merge);
+    state.signals = state.signals.map(merge);
+    Object.entries(snapshot.assets).forEach(([symbol, asset]) => {
+      if (isRealAsset(asset)) state.stocks[symbol] = { ...stockConfig(symbol), ...asset };
+    });
+    state.lastUpdated = snapshot.updatedAt;
+    state.dataMode = "snapshot";
+    saveCache();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchWithTimeout(url, timeout = 9000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
@@ -379,25 +404,47 @@ function normalizeChart(symbol, payload) {
     open: last.open || previousClose,
     volume: last.volume || meta.regularMarketVolume || 0,
     marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : last.timestamp,
+    marketTimeText: meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000).toLocaleString("zh-CN", { hour12: false }) : "以日 K 日期为准",
     series: points,
-    demo: false
+    demo: false,
+    source: "Yahoo Finance"
   };
 }
 
+function knownAsset(symbol) {
+  return [...INDEX_CONFIG, ...SIGNAL_CONFIG, ...POPULAR_STOCKS, ...searchResults].find(item => item.symbol === symbol) || stockConfig(symbol);
+}
+
 async function fetchAsset(symbol, range = "3mo", interval = "1d") {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false&events=div%2Csplits`;
-  return normalizeChart(symbol, await fetchWithTimeout(url));
+  try {
+    return await window.MarketData.fetchAsset(symbol, knownAsset(symbol));
+  } catch (tencentError) {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false&events=div%2Csplits`;
+      return normalizeChart(symbol, await fetchWithTimeout(url));
+    } catch {
+      throw tencentError;
+    }
+  }
 }
 
 async function fetchPeriodChart(symbol, period) {
-  const config = PERIODS[period];
-  const asset = await fetchAsset(symbol, config.range, config.interval);
-  if (period === "3d") {
-    const sessions = [...new Set(asset.series.map(point => new Date(point.timestamp).toDateString()))];
-    const recentSessions = new Set(sessions.slice(-3));
-    asset.series = asset.series.filter(point => recentSessions.has(new Date(point.timestamp).toDateString()));
+  try {
+    return await window.MarketData.fetchPeriodChart(symbol, knownAsset(symbol), period);
+  } catch (tencentError) {
+    try {
+      const config = PERIODS[period];
+      const asset = await fetchAsset(symbol, config.range, config.interval);
+      if (period === "3d") {
+        const sessions = [...new Set(asset.series.map(point => new Date(point.timestamp).toDateString()))];
+        const recentSessions = new Set(sessions.slice(-3));
+        asset.series = asset.series.filter(point => recentSessions.has(new Date(point.timestamp).toDateString()));
+      }
+      return asset;
+    } catch {
+      throw tencentError;
+    }
   }
-  return asset;
 }
 
 async function fetchMarketNews() {
@@ -502,8 +549,9 @@ function greeting() {
 }
 
 function dataStatus() {
-  if (state.dataMode === "live") return { label: "实时快照", className: "live" };
+  if (state.dataMode === "live") return { label: "实时行情", className: "live" };
   if (state.dataMode === "partial") return { label: "部分实时", className: "live" };
+  if (state.dataMode === "snapshot") return { label: "真实快照", className: "live" };
   if (state.dataMode === "cache") return { label: "离线缓存", className: "demo" };
   return { label: "演示快照", className: "demo" };
 }
@@ -633,7 +681,7 @@ function priceChart(asset, period, detail = false) {
 
 function renderStockTile(asset) {
   return `<button class="stock-tile ${asset.changePercent >= 0 ? "positive" : "negative"} ${asset.symbol === state.selectedStock ? "active" : ""}" data-action="select-stock" data-symbol="${escapeHTML(asset.symbol)}" aria-label="查看 ${escapeHTML(asset.name)}">
-    <strong>${escapeHTML(asset.symbol.replace(/\.(SS|SZ|HK)$/, ""))}</strong><small>${escapeHTML(asset.name)}</small>
+    <strong>${escapeHTML(asset.symbol.replace(/\.(SS|SZ|HK)$/, ""))}</strong><small>${asset.demo ? "演示数据 · " : ""}${escapeHTML(asset.name)}</small>
     <div class="tile-data"><span class="tile-price">${formatNumber(asset.price)}</span><span class="tile-change">${signed(asset.changePercent)}</span></div>
   </button>`;
 }
@@ -643,7 +691,7 @@ function renderChartPanel(asset, detail = false) {
   return `<div class="${detail ? "stock-detail-chart" : ""}">
     <div class="chart-head">
       <button class="stock-identity text-button" data-action="open-stock" data-symbol="${escapeHTML(asset.symbol)}">
-        <span class="stock-logo">${escapeHTML(asset.symbol.slice(0, 2))}</span><span><h3>${escapeHTML(asset.name)}</h3><p>${escapeHTML(asset.symbol)} · ${escapeHTML(asset.exchange || "GLOBAL")}</p></span>
+        <span class="stock-logo">${escapeHTML(asset.symbol.slice(0, 2))}</span><span><h3>${escapeHTML(asset.name)}</h3><p>${escapeHTML(asset.symbol)} · ${escapeHTML(asset.demo ? "演示数据" : asset.source || "公开行情")} · ${escapeHTML(asset.marketTimeText || "时间未知")}</p></span>
       </button>
       <div class="chart-price"><strong>${formatPrice(asset.price, asset.currency)}</strong><span class="${changeClass(metrics.changePercent)}">${signed(metrics.changePercent)} · ${PERIODS[state.selectedPeriod].label}</span></div>
     </div>
@@ -781,7 +829,7 @@ async function refreshData(trigger = "manual") {
   document.querySelectorAll('[data-action="refresh"]').forEach(button => { button.disabled = true; button.classList.add("loading"); });
   if (trigger === "manual") showToast(`正在同步 ${SIGNAL_CONFIG.length} 个指数与板块、公开资讯…`);
   const indexJobs = INDEX_CONFIG.map(config => fetchAsset(config.symbol));
-  const signalJobs = settleWithConcurrency(SIGNAL_CONFIG, config => fetchAsset(config.symbol), 10);
+  const signalJobs = settleWithConcurrency(SIGNAL_CONFIG, config => fetchAsset(config.symbol), 4);
   const stockJobs = state.watchlist.map(symbol => fetchAsset(symbol, "1y", "1d"));
   const selectedJob = fetchPeriodChart(state.selectedStock, state.selectedPeriod);
   const [indices, signals, stocks, selectedChart, news] = await Promise.all([
@@ -797,15 +845,16 @@ async function refreshData(trigger = "manual") {
     successes += 1;
   }
   if (news) state.news = news;
-  state.lastUpdated = Date.now();
-  state.dataMode = successes === 0 ? "demo" : successes < attempts ? "partial" : "live";
+  if (successes) state.lastUpdated = Date.now();
+  if (successes) state.dataMode = successes < attempts ? "partial" : "live";
+  else if (!["snapshot", "cache"].includes(state.dataMode)) state.dataMode = "demo";
   if (state.dataMode !== "demo") saveCache();
   if (trigger === "auto") safeSet(STORAGE.autoRefresh, new Date().toISOString().slice(0, 10));
   refreshInProgress = false;
   render();
   document.querySelectorAll('[data-action="refresh"]').forEach(button => { button.disabled = false; button.classList.remove("loading"); });
   if (trigger === "manual") {
-    showToast(successes ? `已更新 ${successes}/${attempts} 项行情${news ? "，资讯已同步" : "，新闻暂用原列表"}` : "公开接口暂不可用，已保留演示快照");
+    showToast(successes ? `已更新 ${successes}/${attempts} 项行情${news ? "，资讯已同步" : "，新闻暂用原列表"}` : "行情接口暂不可用，已保留现有数据及原时间");
   }
 }
 
@@ -936,7 +985,7 @@ function openStockDetail(symbol) {
   if (!state.watchlist.includes(symbol)) return;
   state.selectedStock = symbol;
   const asset = selectedAsset();
-  document.getElementById("stock-detail").innerHTML = `<div class="stock-detail-inner"><div class="stock-detail-header"><div><p class="eyebrow">ASSET DETAIL</p><h2 style="margin:0">${escapeHTML(asset.name)} <span style="color:var(--muted);font-size:12px;font-weight:400">${escapeHTML(asset.symbol)}</span></h2></div><div class="stock-detail-actions"><button class="icon-button" data-action="remove-stock" data-symbol="${escapeHTML(symbol)}" aria-label="移除自选">${icon("trash")}</button><button class="icon-button" data-action="close-stock" aria-label="关闭">${icon("close")}</button></div></div>${renderChartPanel(asset, true)}<p class="detail-description">行情来自公开接口，可能存在延迟；接口不可用时会显示演示数据。周期涨跌幅按所选区间首个与最后一个有效价格计算。</p></div>`;
+  document.getElementById("stock-detail").innerHTML = `<div class="stock-detail-inner"><div class="stock-detail-header"><div><p class="eyebrow">ASSET DETAIL</p><h2 style="margin:0">${escapeHTML(asset.name)} <span style="color:var(--muted);font-size:12px;font-weight:400">${escapeHTML(asset.symbol)}</span></h2></div><div class="stock-detail-actions"><button class="icon-button" data-action="remove-stock" data-symbol="${escapeHTML(symbol)}" aria-label="移除自选">${icon("trash")}</button><button class="icon-button" data-action="close-stock" aria-label="关闭">${icon("close")}</button></div></div>${renderChartPanel(asset, true)}<p class="detail-description">行情优先来自腾讯公开接口，可能存在延迟；每日快照和离线缓存会保留真实行情时间。仅明确标注“演示数据”的内容为模拟值。周期涨跌幅按所选区间首个与最后一个有效价格计算。</p></div>`;
   const modal = document.getElementById("stock-modal");
   if (!modal.open) modal.showModal();
   requestAnimationFrame(setupChartHover);
@@ -1055,10 +1104,16 @@ const observer = new IntersectionObserver(entries => {
   document.querySelectorAll("[data-nav]").forEach(button => button.classList.toggle("active", button.dataset.nav === visible.target.id));
 }, { rootMargin: "-15% 0px -65% 0px", threshold: [0, .2, .5] });
 
-initializeData();
-render();
-["overview", "signals", "news", "watchlist"].forEach(id => observer.observe(document.getElementById(id)));
-document.getElementById("footer-year").textContent = `© ${new Date().getFullYear()}`;
-setInterval(checkDailyRefresh, 60000);
-window.addEventListener("focus", checkDailyRefresh);
-setTimeout(checkDailyRefresh, 700);
+async function startDashboard() {
+  initializeData();
+  render();
+  const snapshotLoaded = await loadMarketSnapshot();
+  if (snapshotLoaded) render();
+  ["overview", "signals", "news", "watchlist"].forEach(id => observer.observe(document.getElementById(id)));
+  document.getElementById("footer-year").textContent = `© ${new Date().getFullYear()}`;
+  setInterval(checkDailyRefresh, 60000);
+  window.addEventListener("focus", checkDailyRefresh);
+  setTimeout(checkDailyRefresh, 700);
+}
+
+startDashboard();
